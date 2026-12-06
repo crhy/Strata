@@ -115,6 +115,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     SESSION_WAIT_MAX_S,
     STALL_CPU_EPS_S,
     STALL_IO_EPS_B,
+    TEMP_AFTER_KEY,
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
@@ -907,6 +908,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_temp_after = False      # q4t01: the engine takes GEN temp_after=ID:F (READY <ctx> ... temp_after): once it emits ID, the request's later tokens draw at F
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -994,6 +996,7 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                self.can_temp_after = "temp_after" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1656,6 +1659,15 @@ class StrataEngine:
         if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
                 and hold[0] > 0 and hold[1] >= 0):
             keys += f" hold={hold[0]}:{hold[1]}"
+        # q4t01 temp_after (TEMP_AFTER_KEY): (</think>'s token id, the answer temperature), set by the server for an
+        # engine whose READY line says "temp_after", never by a client: once the engine emits the id, the request's
+        # later tokens draw at F (top_p / top_k / min_p unchanged), so thinking runs at think_temperature and the
+        # answer at answer_temperature (the config's think_temperature / answer_temperature).
+        ta = sampling.get(TEMP_AFTER_KEY)
+        if (isinstance(ta, tuple) and len(ta) == 2 and isinstance(ta[0], int) and not isinstance(ta[0], bool) and ta[0] >= 0
+                and isinstance(ta[1], (int, float)) and not isinstance(ta[1], bool)
+                and math.isfinite(float(ta[1])) and float(ta[1]) >= 0.0):
+            keys += f" temp_after={ta[0]}:{float(ta[1])!r}"
         # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
@@ -4592,6 +4604,8 @@ class Service:
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+        self.think_temperature = None                 # q4t01: the config's "think_temperature" (None: unset, the feature is off); set at start-up from the run config
+        self.answer_temperature = None                # q4t01: the config's "answer_temperature" (None: unset); with think_temperature, thinking runs at one and the answer at the other
         try:                                          # Inkling: one default thinking budget for every level (STRATA_INKLING_THINKING_BUDGET, tokens, 0 = none); None: by level
             env_budget = os.environ.get("STRATA_INKLING_THINKING_BUDGET", "").strip()
             self.inkling_thinking_budget = max(0, int(env_budget)) if env_budget else None
@@ -6456,6 +6470,10 @@ class Service:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
+        # q4t01: whether the request itself names a temperature (read before the merge: the model card and the config's
+        # sampling block are not the request's own).  A request that names one keeps it - the config's
+        # think_temperature / answer_temperature never override it.
+        req_names_temperature = isinstance(sampling, dict) and sampling.get("temperature") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
@@ -6684,9 +6702,25 @@ class Service:
                     if (budget and getattr(self.engine, "can_hold", False) is True
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
-                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
+                            and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers reject hold=)
                         te = self.tok.encode(THINK_END, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
+                    # q4t01: the config's think/answer temperatures.  With both set and an engine whose READY line says
+                    # "temp_after", the request's temperature comes from the config, not the model card: a thinking
+                    # request runs at think_temperature and the engine switches the reply to answer_temperature when it
+                    # emits </think> (the GEN key temp_after=ID:F, TEMP_AFTER_KEY below); a request that does not think
+                    # runs at answer_temperature.  A request that names its own temperature keeps it, and </think> has
+                    # to be one token for the engine to know when to switch.
+                    temp_after_end = None
+                    if (self.think_temperature is not None and self.answer_temperature is not None
+                            and not req_names_temperature
+                            and getattr(self.engine, "can_temp_after", False) is True
+                            and getattr(self.engine, "split_engine", False) is not True):
+                        te = self.tok.encode(THINK_END, parse_special=True)
+                        temp_after_end = te[0] if len(te) == 1 else None
+                        if temp_after_end is not None:
+                            sampling = {**(sampling or {}),
+                                        "temperature": self.think_temperature if thinking else self.answer_temperature}
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
@@ -6701,6 +6735,20 @@ class Service:
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
                             pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                        # q4t01: the config's think/answer temperatures.  While the reply is still thinking (</think>
+                        # not emitted yet), the pass carries the switch: the engine draws the reply's later tokens at
+                        # answer_temperature once it emits </think>.  Once </think> is in raw_ids - the wrap-up's own
+                        # text, a close retry put it there - the rest of the reply is the answer: answer_temperature,
+                        # no switch left to make.  Never a client's key.
+                        if temp_after_end is not None:
+                            if temp_after_end in raw_ids:
+                                pass_sampling = {k: v for k, v in (pass_sampling or {}).items() if k != TEMP_AFTER_KEY}
+                                pass_sampling["temperature"] = self.answer_temperature
+                            else:
+                                pass_sampling = {**(pass_sampling or {}),
+                                                 TEMP_AFTER_KEY: (temp_after_end, self.answer_temperature)}
+                        elif sampling and TEMP_AFTER_KEY in sampling:   # (never a client's: strip it from a copy)
+                            pass_sampling = {k: v for k, v in pass_sampling.items() if k != TEMP_AFTER_KEY}
                         if (pass_n or os.environ.get("STRATA_INKLING_PROMPT_CKPT") == "0") and self.inkling and str((getattr(self.engine, "info", None) or {}).get("ckpt_key")) == "1":
                             # a later pass of this request (the thinking budget's wrap-up, a reply written again): the engine
                             # keeps the checkpoint the first pass saved at the end of the prompt the client sends back next
@@ -10279,6 +10327,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         per_replica = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
         svc.requested_slots = per_replica * len(groups) if groups else per_replica
     svc.answer_room = cfg.get("answer_room") is not False
+    # q4t01: the config's think/answer temperatures.  Both set: a thinking request runs at think_temperature and the
+    # engine switches the answer to answer_temperature when it emits </think> (the GEN key temp_after=ID:F); a request
+    # that does not think runs at answer_temperature.  A request that names its own temperature keeps it.  An engine
+    # whose READY line does not say "temp_after" gets neither (the feature needs the engine's switch).
+    for _temp_key in ("think_temperature", "answer_temperature"):
+        _v = cfg.get(_temp_key)
+        if _v is None:
+            continue
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(float(_v)) or float(_v) < 0:
+            raise SystemExit(f'[strata] config "{_temp_key}" must be a number >= 0, not {_v!r}')
+        setattr(svc, _temp_key, float(_v))
+    if svc.think_temperature is not None and svc.answer_temperature is not None:
+        print(f"[strata] think/answer temperatures: thinking at {svc.think_temperature}, the answer at "
+              f"{svc.answer_temperature} (the engine switches when it emits </think>)", flush=True)
     if svc.inkling:                                     # #7043: a cap on the pictures the CPU picture reader gets (the reader the run config names, else CUDA and cpu), its own setting, 0 = off
         svc.inkling_cfg = cfg
         svc.inkling_cpu_pictures = inkling_kind.cpu_picture_reader(cfg)

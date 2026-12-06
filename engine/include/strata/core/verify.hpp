@@ -362,6 +362,16 @@ public:
         }
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// q4t01 temp_after (GEN and BGEN): the slot's temperature and greedy flag only (top_p / top_k / min_p / penalties / bias
+    /// stay as set_slot_sampling left them).  A slot whose window emitted its trigger token draws its later rows at F.
+    /// Set on the first stage, it reaches the last.
+    void set_slot_temperature(int slot, float temperature) {
+        if (slot >= 0 && slot < (int) slot_sp_.size()) {
+            slot_sp_[(size_t) slot].temperature = temperature;
+            slot_sp_[(size_t) slot].greedy = temperature <= 0.0f;
+        }
+        if (next_) next_->set_slot_temperature(slot, temperature);
+    }
     /// A slot's logit bias (n_vocab floats; empty = none), added before the penalties and filters of its row, as a solo request's.  Reaches the last stage.
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
     /// The slot's reply tail for its penalty window: the `n` tokens its session consumed since the reply began (the last penalty_last_n are used), the

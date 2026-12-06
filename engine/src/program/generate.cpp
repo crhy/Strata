@@ -17239,7 +17239,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb temp_after\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "temp_after": GEN temp_after=ID:F (q4t01)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -17630,6 +17630,7 @@ int main(int argc, char** argv) {
             int64_t produced = 0, max_new = 0;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
+            strata::core::SlotTempAfter temp_after;   ///< q4t01 temp_after=ID:F: the slot's later rows draw at F once its own window emits ID (id -1: never)
             Clock::time_point t0;
             // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
             // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
@@ -18373,6 +18374,10 @@ int main(int argc, char** argv) {
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
+                    if (sl.temp_after.id >= 0 && (int64_t) y == sl.temp_after.id) {
+                        strata::core::slot_temp_after_emitted(sl.temp_after, (int64_t) y);
+                        ver.set_slot_temperature(b, sl.temp_after.f);   // its next window draws at F
+                    }
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
@@ -19021,6 +19026,10 @@ int main(int argc, char** argv) {
                     ++bt_rows;
                     ++pipe_rows;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
+                    if (sl.temp_after.id >= 0 && (int64_t) y == sl.temp_after.id) {
+                        strata::core::slot_temp_after_emitted(sl.temp_after, (int64_t) y);
+                        ver.set_slot_temperature(blk.b, sl.temp_after.f);   // its next window draws at F
+                    }
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
@@ -19174,6 +19183,10 @@ int main(int argc, char** argv) {
                     ++bt_rows;
                     ++pipe_rows;
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
+                    if (sl.temp_after.id >= 0 && (int64_t) y == sl.temp_after.id) {
+                        strata::core::slot_temp_after_emitted(sl.temp_after, (int64_t) y);
+                        ver.set_slot_temperature(gi * GS + t, sl.temp_after.f);   // its next window draws at F
+                    }
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
@@ -19957,6 +19970,12 @@ int main(int argc, char** argv) {
             // (</think>) came first, with the session at exactly what was emitted (serve_hold_remaining); DONE says "hold".
             // Absent = as before.  An older engine skips the key (unknown keys are skipped), and says no "hold" in READY.
             long long req_hold_n = -1, req_hold_id = -1;
+            // temp_after=ID:F (q4t01: the server's think/answer temperatures, GEN and BGEN): once token ID (</think>)
+            // is emitted, the request's later tokens draw at temperature F (top_p / top_k / min_p unchanged).  Absent
+            // = as before; an older engine skips the key.  A malformed value is an ERR, like logit_bias's.
+            long long req_temp_after_id = -1;
+            float req_temp_after_f = 0.0f;
+            std::string temp_after_error;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
@@ -20003,6 +20022,15 @@ int main(int argc, char** argv) {
                             const long long hid = std::strtoll(he + 1, &ie, 10);
                             if (ie != he + 1 && *ie == '\0' && hid >= 0) { req_hold_n = hn; req_hold_id = hid; }
                         }
+                    }
+                    else if (key == "temp_after") {
+                        int64_t ta_id = -1;
+                        float ta_f = 0.0f;
+                        if (strata::core::parse_temp_after_value(tok.c_str() + eq + 1, ta_id, ta_f)) {
+                            req_temp_after_id = ta_id;
+                            req_temp_after_f = ta_f;
+                        } else
+                            temp_after_error = "expected ID:F (a non-negative token id and a temperature >= 0), got '" + tok.substr(eq + 1) + "'";
                     }
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
@@ -20074,6 +20102,10 @@ int main(int argc, char** argv) {
             std::string bias_error;
             if (req_bias_present && !strata::core::parse_logit_bias(req_bias_text, (int) n_vocab, req_bias, bias_error)) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
+                continue;
+            }
+            if (!temp_after_error.empty()) {
+                std::printf("ERR temp_after: %s\n", temp_after_error.c_str());
                 continue;
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
@@ -22810,6 +22842,19 @@ int main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+            // q4t01 temp_after: once the trigger token (</think>) is emitted, the request's later windows draw at F.
+            // Called from the emit loops when the token arrives; the Philox stream is keyed by (seed, position), so the
+            // switch moves no draws that already happened.  Absent key: never called, byte-identical to before.
+            bool temp_after_done = req_temp_after_id < 0;
+            auto temp_after_apply = [&]() {
+                if (temp_after_done) return;
+                temp_after_done = true;
+                req_sp.temperature = req_temp_after_f;
+                req_sp.greedy = req_temp_after_f <= 0.0f;
+                ver.set_sampling(req_sp);
+                if (pipe) ver_b.set_sampling(req_sp);
+                if (use_mtp) mtp.set_draft_sampling(req_sp);
+            };
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
                                       o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
@@ -23810,6 +23855,7 @@ int main(int argc, char** argv) {
                     for (int i = 0; !nf && i <= a && produced_n < cap_now() && !eos; ++i) {
                         std::printf("T %d\n", (int) outp[(size_t) i]);
                         if (hold_on && (int64_t) outp[(size_t) i] == req_hold_id) hold_on = false;
+                        if (!temp_after_done && (int64_t) outp[(size_t) i] == req_temp_after_id) temp_after_apply();
                         if (dump_on) dump_ids.push_back(outp[(size_t) i]);
                         if (req_logprobs >= 0) emit_lp_line(V1(A), i, outp[(size_t) i], req_logprobs, req_allowed);
                         strata::core::progress_beat();
@@ -24518,6 +24564,7 @@ int main(int argc, char** argv) {
                 for (int i = merged ? a : 0; i <= a && produced_n < cap_now() && !eos; ++i) {   // (merged: row T-1 only)
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     if (hold_on && (int64_t) outv[(size_t) i] == req_hold_id) hold_on = false;
+                    if (!temp_after_done && (int64_t) outv[(size_t) i] == req_temp_after_id) temp_after_apply();
                     if (dump_on) dump_ids.push_back(outv[(size_t) i]);
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
@@ -25021,6 +25068,11 @@ int main(int argc, char** argv) {
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
                     sl.hold = strata::core::slot_hold_from(req_hold_n, req_hold_id, hold_on);   // the thinking budget goes on in the slot's windows (hold_on: the first token was not ID)
+                    // q4t01 temp_after: the slot's later rows draw at F once its own window emits ID.  When the trigger
+                    // was already emitted on the solo path, req_sp already carries F (temp_after_apply ran) and the slot
+                    // needs no switch of its own.
+                    sl.temp_after = temp_after_done ? strata::core::SlotTempAfter{}
+                                                    : strata::core::slot_temp_after_from(req_temp_after_id, req_temp_after_f);
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it

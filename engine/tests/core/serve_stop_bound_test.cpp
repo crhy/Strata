@@ -208,4 +208,49 @@ int main() {
                     }
     }
     std::cout << "SUMMARY stop_skip decision cases=" << skip_cases << " ledger cases=" << ledger_cases << " passed\n";
+
+    // ---- q4t01 temp_after=ID:F: the GEN key's parse and the slot's switch-on-trigger -------------------------------
+    // parse_temp_after_value: "ID:F", ID a non-negative integer, F a finite number >= 0; anything else is malformed.
+    {
+        int64_t id = -1;
+        float f = -1.0f;
+        const char* good[] = {"0:0", "7777:0.9", "151645:0.6", "42:0", "100:1.0", "999999:2.5", "7:0.0001"};
+        for (const char* g : good) {
+            id = -1;
+            f = -1.0f;
+            assert(strata::core::parse_temp_after_value(g, id, f));
+            assert(id >= 0 && std::isfinite(f) && f >= 0.0f);
+        }
+        assert(strata::core::parse_temp_after_value("151645:0.6", id, f) && id == 151645 && std::fabs(f - 0.6f) < 1e-6f);
+        const char* bad[] = {"", ":", "abc", "1", "1:", ":0.6", "-1:0.6", "1:-0.6", "1:abc", "1.5:0.6", "1:1:2",
+                             "1:nan", "1:inf", "x:1", ":1", "1:+0.6x"};
+        for (const char* b : bad) {
+            id = 12345;
+            f = 0.5f;
+            assert(!strata::core::parse_temp_after_value(b, id, f));   // malformed: id/f left for the ERR path
+        }
+        assert(!strata::core::parse_temp_after_value(nullptr, id, f));
+    }
+    // slot_temp_after_from: a negative id or a bad F disarms it; a real id and a finite F >= 0 arm it.
+    {
+        const strata::core::SlotTempAfter a = strata::core::slot_temp_after_from(151645, 0.6f);
+        assert(a.id == 151645 && std::fabs(a.f - 0.6f) < 1e-6f);
+        assert(strata::core::slot_temp_after_from(-1, 0.6f).id == -1);      // no trigger: never switches
+        assert(strata::core::slot_temp_after_from(151645, -0.1f).id == -1);  // F < 0: disarmed
+        assert(strata::core::slot_temp_after_from(151645, 0.0f).id == 151645);   // F == 0 (greedy) is valid
+    }
+    // slot_temp_after_emitted: the switch is done when the emitted token IS the trigger; other tokens leave it armed.
+    {
+        strata::core::SlotTempAfter t = strata::core::slot_temp_after_from(151645, 0.6f);
+        strata::core::slot_temp_after_emitted(t, 100);
+        assert(t.id == 151645);                       // not the trigger: still armed
+        strata::core::slot_temp_after_emitted(t, 151645);
+        assert(t.id == -1);                           // the trigger came: done, F applies to later tokens
+        strata::core::slot_temp_after_emitted(t, 151645);
+        assert(t.id == -1);                           // idempotent once done
+        strata::core::SlotTempAfter off;              // a disarmed slot never switches
+        strata::core::slot_temp_after_emitted(off, 151645);
+        assert(off.id == -1);
+    }
+    std::cout << "SUMMARY temp_after cases passed\n";
 }

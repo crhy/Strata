@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::core {
@@ -55,6 +57,38 @@ inline void slot_hold_emitted(SlotHold& h, int64_t y) {
 // the slot reached its hold (ID not emitted, max_new not reached): BDONE says "hold"
 inline bool slot_hold_reached(const SlotHold& h, int64_t produced, int64_t max_new) {
     return h.on && produced >= h.n && produced < max_new;
+}
+
+// q4t01 temp_after=ID:F (the server's think/answer temperatures, GEN and BGEN): once token ID (</think>) is emitted, the
+// request's later tokens draw at temperature F (top_p / top_k / min_p unchanged).  id < 0: never.  The Philox stream is
+// keyed by (seed, position), so switching the temperature mid-generation does not move the draws that already happened.
+// A slot carries its own copy (--batch): each slot flips when its own window emits ID.
+struct SlotTempAfter {
+    int64_t id = -1;
+    float f = 0.0f;
+};
+inline SlotTempAfter slot_temp_after_from(int64_t id, float f) {
+    SlotTempAfter t;
+    t.id = id >= 0 && std::isfinite(f) && f >= 0.0f ? id : -1;
+    t.f = t.id >= 0 ? f : 0.0f;
+    return t;
+}
+// a token y was emitted: the switch is done when it is ID (F applies to the tokens after it); id goes back to -1
+inline void slot_temp_after_emitted(SlotTempAfter& t, int64_t y) {
+    if (t.id >= 0 && y == t.id) t.id = -1;
+}
+// parse "ID:F" (a temp_after value): ID a non-negative integer, F a finite number >= 0; anything else is malformed
+inline bool parse_temp_after_value(const char* v, int64_t& id, float& f) {
+    if (v == nullptr) return false;
+    char* e = nullptr;
+    const long long raw = std::strtoll(v, &e, 10);
+    if (e == nullptr || e == v || *e != ':' || raw < 0) return false;   // (e == v: no digits before the colon)
+    char* f2 = nullptr;
+    const double fv = std::strtod(e + 1, &f2);
+    if (f2 == nullptr || f2 == e + 1 || *f2 != '\0' || !std::isfinite(fv) || fv < 0.0) return false;   // (f2 == e + 1: no F)
+    id = raw;
+    f = (float) fv;
+    return true;
 }
 
 // #4677: the bound is on by default on every backend; STRATA_SERVE_STOP_BOUND=0 (the variable's value, passed in)
