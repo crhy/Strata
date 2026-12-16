@@ -1,0 +1,50 @@
+{
+ "exe": "/media/rhy/data/strata-qwen4/Strata/terminal/engine/strata",
+ "args": [
+  "--pack",
+  "/media/rhy/data/strata-qwen4/pack-ob",
+  "--native",
+  "/media/rhy/data/strata-qwen4/q4-ob-trunk40.gguf",
+  "--ple-gguf",
+  "/media/rhy/data/Models/Qwen4-35B-A3B/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+  "--ple-io",
+  "ram",
+  "--kv",
+  "q4_0",
+  "--max-context",
+  "262144",
+  "--expert-profile",
+  "/media/rhy/data/strata-qwen4/expert-profile-40x256.bin",
+  "--expert-cache",
+  "4999",
+  "--mtp",
+  "/media/rhy/data/strata-qwen4/rt-q4_0-dvocab",
+  "--mtp-hnorm",
+  "stream",
+  "--mtp-q4",
+  "all",
+  "--spec",
+  "4",
+  "--spec-min-p",
+  "0.35",
+  "--prefill",
+  "512"
+ ],
+ "cwd": "/media/rhy/data/strata-qwen4/Strata/terminal",
+ "tokenizer": "/media/rhy/data/strata-qwen4/pack-ob/tokenizer",
+ "model_name": "qwen4-35b-a3b-obliterated",
+ "log": "/media/rhy/data/strata-qwen4/Strata/terminal/strata-qwen4-ob.log",
+ "port": 8080,
+ "gpu": [
+  0
+ ],
+ "gpus_asked": true,
+ "gpu_order": "as_given",
+ "drafting": "mtp",
+ "lib_dirs": [
+  "/usr/local/cuda/bin",
+  "/usr/local/cuda/lib64"
+ ],
+ "fit_max_tokens": true,
+ "reasoning_budget_tokens": 8000
+}
