@@ -83,6 +83,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import decision as decision_api  # noqa: E402
 from serve import images as images_api  # noqa: E402
 
 IM_END = "<|im_end|>"
@@ -6666,7 +6667,7 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/decision"):
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -6726,7 +6727,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/decision"):
                     self.record = svc.begin_request(path, req)
                 if path == "/v1/responses":
                     self._responses(req)
@@ -6741,6 +6742,8 @@ def make_handler(svc: Service):
                     self._json(code, body)
                 elif path == "/v1/chat/completions":
                     self._openai(req)
+                elif path == "/v1/decision":
+                    self._decision(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
@@ -7038,6 +7041,36 @@ def make_handler(svc: Service):
                     yield item
             finally:
                 items.close()
+
+        def _decision(self, req):
+            """Jev-style decisions (serve/decision.py): one typed JSON answer per context, one shared schema,
+            results in the order of contexts.  One-shot generations (no thinking, greedy by default); the engine's
+            conversation cache makes every context after the first cheap behind the shared prefix."""
+            svc.load()
+            plan = decision_api.plan(req)
+            cancel = threading.Event()
+            self._watch_client(cancel)                       # #430 #431: a client that left stops the engine
+            results = []
+            for context in plan["contexts"]:
+                messages = [{"role": "system", "content": plan["system"]}, {"role": "user", "content": context}]
+                ids, thinking, max_new = svc.prepare(messages, None, {"enable_thinking": False}, plan["max_new"],
+                                                     req=req, cancel=cancel)
+                parts, finish = [], None
+                for kind, event in svc.run(ids, thinking, None, max_new, plan["sampling"], cancel):
+                    if kind == "ping":
+                        continue
+                    if kind == "event" and event.kind == "content":
+                        parts.append(event.text or "")
+                    elif kind == "done":
+                        finish = event.get("finish")
+                results.append(decision_api.check("".join(parts), finish, plan))
+            body = {"results": results}
+            text = json.dumps(body, ensure_ascii=False)
+            if self.record is not None:
+                with svc.status_lock:
+                    self.record["output"] = text[:262144]
+                    self.record["output_truncated"] |= len(text) > 262144
+            self._json(200, body)
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")

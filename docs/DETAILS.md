@@ -830,6 +830,7 @@ The server listens on `http://127.0.0.1:8080` (change with `--port` in setup, or
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
+| Jev-style decisions: one typed JSON answer per context, up to 256 contexts sharing one schema ([below](#jev-style-decisions)) | `POST /v1/decision` |
 | Model list / health | `GET /v1/models`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing right now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
@@ -2384,6 +2385,20 @@ tools/MCP are refused explicitly. Without `response_format`, ordinary text and t
 Structured SSE buffers the answer while sending keep-alive comments. It emits content only after validation,
 then usage/timings and `[DONE]`; failures emit an SSE error and `[DONE]` without invalid content deltas.
 `/v1/status.structured_output` advertises the formats, validation method and buffered streaming behavior.
+
+### Jev-style decisions
+
+`POST /v1/decision` answers many contexts with typed decisions, in the style of llama.cpp's `parallel-decision`
+branch (`/v1/decision`, [thecodacus/decision-playground](https://github.com/thecodacus/decision-playground)): the body
+takes `contexts` (1-256 strings), optional `instructions`, and a `schema` - either a form
+(`{"fields": [{"name": "sentiment", "type": "string", "options": ["positive", "negative"]}]}`, types `string`,
+`number`, `integer`, `boolean`) or a JSON Schema - plus optional `temperature` (default 0, greedy) and `max_tokens`.
+Every context is answered with one JSON object shaped by the schema, in one generation each (no thinking, no retry);
+`results` comes back in the order of `contexts`, each `{"answer": {...} | null, "valid": bool, "error": str | null}`.
+A context whose answer is not JSON or fails the schema is reported `valid: false` with the reason, never retried.
+The shared instructions+schema prefix makes every context after the first cheap through the engine's conversation
+cache, and decisions run one-shot (`strata_checkpoint: false`), out of the conversation. The engine boundary yields
+token ids only and has no grammar decoder, so results carry typed answers, not per-option probabilities.
 
 ### API request monitor
 
